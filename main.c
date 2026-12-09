@@ -11,26 +11,39 @@
 #include <stdint.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <string.h>
 
-#define MAX_EVENTS 1024
-#define BUFFER_SIZE 4096
+#define MAX_EVENTS 56
+#define BUFFER_SIZE 1024
+
+static volatile sig_atomic_t shutdown_requested = 0;
+
+static void handle_shutdown_signal(int signal_number)
+{
+    (void)signal_number;
+    shutdown_requested = 1;
+}
 
 void run_server(int epoll_fd, int server_fd)
 {
     struct epoll_event events[MAX_EVENTS];
 
-    while (1)
+    while (!shutdown_requested)
     {
         int num_events = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
         if (num_events == -1)
         {
             if (errno == EINTR)
+            {
+                if (shutdown_requested)
+                    break;
                 continue; // Interrupted by signal
+            }
             perror("epoll_wait failed");
             exit(EXIT_FAILURE);
         }
 
-        for (int i = 0; i < num_events; i++)
+        for (int i = 0; i < num_events && !shutdown_requested; i++)
         {
             int fd = events[i].data.fd;
             uint32_t ev = events[i].events;
@@ -40,7 +53,7 @@ void run_server(int epoll_fd, int server_fd)
             // ----------------------------------------------------
             if (fd == server_fd)
             {
-                while (1)
+                while (!shutdown_requested)
                 {
                     struct sockaddr_in client_addr;
                     socklen_t client_len = sizeof(client_addr);
@@ -141,6 +154,29 @@ void run_server(int epoll_fd, int server_fd)
 
 int main(void)
 {
+    struct sigaction shutdown_action = {0};
+    shutdown_action.sa_handler = handle_shutdown_signal;
+    sigemptyset(&shutdown_action.sa_mask);
+
+    if (sigaction(SIGINT, &shutdown_action, NULL) == -1 ||
+        sigaction(SIGTERM, &shutdown_action, NULL) == -1)
+    {
+        perror("sigaction failed");
+        return EXIT_FAILURE;
+    }
+
+    sigset_t shutdown_signals;
+    sigemptyset(&shutdown_signals);
+    sigaddset(&shutdown_signals, SIGINT);
+    sigaddset(&shutdown_signals, SIGTERM);
+
+    int mask_error = pthread_sigmask(SIG_BLOCK, &shutdown_signals, NULL);
+    if (mask_error != 0)
+    {
+        fprintf(stderr, "pthread_sigmask failed: %s\n", strerror(mask_error));
+        return EXIT_FAILURE;
+    }
+
     // Ignore SIGPIPE to prevent unexpected process termination on closed client sockets
     signal(SIGPIPE, SIG_IGN);
 
@@ -148,8 +184,25 @@ int main(void)
     setup_epoll(server_fd);
     thread_pool = thread_pool_init(THREAD_POOL_SIZE);
 
+    mask_error = pthread_sigmask(SIG_UNBLOCK, &shutdown_signals, NULL);
+    if (mask_error != 0)
+    {
+        fprintf(stderr, "pthread_sigmask failed: %s\n", strerror(mask_error));
+        thread_pool_destroy(thread_pool);
+        close(server_fd);
+        close(epoll_fd);
+        return EXIT_FAILURE;
+    }
+
     printf("Server initialized with %d worker threads. Ready for traffic.\n", THREAD_POOL_SIZE);
     run_server(epoll_fd, server_fd);
+
+    if (shutdown_requested)
+        printf("\nShutdown requested; stopping worker threads...\n");
+
+    thread_pool_destroy(thread_pool);
+    close(server_fd);
+    close(epoll_fd);
 
     return 0;
 }
